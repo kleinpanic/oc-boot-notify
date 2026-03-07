@@ -21,12 +21,18 @@ function loadNotifyConfig() {
 }
 
 // ---------------------------------------------------------------------------
-// Session key resolution — finds the most recently active non-cron session
-// for an agent from sessions.json (a flat dict: { sessionKey: { updatedAt } }).
-// Falls back to the configured fallbackSessionKey if resolution fails.
+// Session key resolution — finds the best session to inject into on reboot.
+//
+// Priority order:
+//   1. Exact match on the configured humanChannel target (preferred channel)
+//   2. Most recently updated discord/signal/telegram channel session (non-cron)
+//   3. fallbackSessionKey from notify.json config
+//
+// sessions.json is a flat dict { sessionKey: { updatedAt, channel, ... } }
+// NOT { sessions: [...] } — that shape never existed.
 // ---------------------------------------------------------------------------
 
-function resolveActiveSessionKey(agentId, fallbackKey) {
+function resolveActiveSessionKey(agentId, fallbackKey, humanChannel) {
   const sessionsPath = path.join(
     os.homedir(), ".openclaw", "agents", agentId, "sessions", "sessions.json"
   );
@@ -34,16 +40,67 @@ function resolveActiveSessionKey(agentId, fallbackKey) {
     const raw = fs.readFileSync(sessionsPath, "utf-8");
     const data = JSON.parse(raw);
 
-    // sessions.json is a flat dict { sessionKey: { updatedAt, ... } }
-    // NOT { sessions: [...] } — filter cron/deleted sessions, sort by recency
-    const entries = Object.entries(data)
-      .filter(([k]) => !k.includes(":cron:") && !k.includes(".deleted"))
+    const isRealSession = (k) =>
+      !k.includes(":cron:") &&
+      !k.includes(":subagent:") &&
+      !k.includes(".deleted") &&
+      k !== `agent:${agentId}:main`;  // internal placeholder, not a real channel
+
+    const entries = Object.entries(data).filter(([k]) => isRealSession(k));
+
+    // Priority 1: exact match on configured humanChannel target
+    if (humanChannel?.target) {
+      const targetId = humanChannel.target.replace("channel:", "").replace("direct:", "");
+      const exact = entries.find(([k]) => k.includes(targetId));
+      if (exact) return exact[0];
+    }
+
+    // Priority 2: most recently updated real messaging session (discord/signal/telegram)
+    const messagingSessions = entries
+      .filter(([k]) => k.includes(":discord:") || k.includes(":signal:") || k.includes(":telegram:"))
       .sort(([, a], [, b]) => ((b?.updatedAt) || 0) - ((a?.updatedAt) || 0));
 
-    if (entries.length === 0) return fallbackKey;
-    return entries[0][0];
+    if (messagingSessions.length > 0) return messagingSessions[0][0];
+
+    // Priority 3: fallback
+    return fallbackKey;
   } catch {
     return fallbackKey;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Aborted session detection — sessions where the gateway restarted mid-turn.
+// abortedLastRun=true in sessions.json means the agent was actively running
+// when the gateway went down. Surface these even if no oc-task exists.
+// ---------------------------------------------------------------------------
+
+function getAbortedSessions(agentId, humanChannel) {
+  const sessionsPath = path.join(
+    os.homedir(), ".openclaw", "agents", agentId, "sessions", "sessions.json"
+  );
+  try {
+    const raw = fs.readFileSync(sessionsPath, "utf-8");
+    const data = JSON.parse(raw);
+
+    const targetId = humanChannel?.target?.replace("channel:", "").replace("direct:", "");
+
+    return Object.entries(data)
+      .filter(([k, v]) =>
+        v &&
+        v.abortedLastRun === true &&
+        !k.includes(":cron:") &&
+        !k.includes(":subagent:")
+      )
+      .sort(([, a], [, b]) => ((b?.updatedAt) || 0) - ((a?.updatedAt) || 0))
+      .slice(0, 2)  // at most 2 aborted sessions
+      .map(([k, v]) => ({
+        sessionKey: k,
+        isPreferredChannel: targetId ? k.includes(targetId) : false,
+        updatedAt: v.updatedAt,
+      }));
+  } catch {
+    return [];
   }
 }
 
@@ -91,9 +148,20 @@ function getPostRestartTasks(agentId) {
 // most recently active session so it knows exactly what was interrupted.
 // ---------------------------------------------------------------------------
 
-function buildAgentWakeupMessage(agentId, inProgress, postRestart) {
+function buildAgentWakeupMessage(agentId, inProgress, postRestart, abortedSessions) {
   const lines = ["SYSTEM: Gateway restarted. Here is your interrupted work:"];
   lines.push("");
+
+  if (abortedSessions.length > 0) {
+    lines.push("## ⚠️ Your session was interrupted mid-turn:");
+    lines.push("The gateway went down while you were actively running. Your last turn did not complete.");
+    for (const s of abortedSessions) {
+      const when = s.updatedAt ? new Date(s.updatedAt).toISOString() : "unknown time";
+      lines.push(`  Session: ${s.sessionKey.slice(0, 60)} (aborted at ${when})`);
+    }
+    lines.push("Check what you were doing and whether any partial work needs cleanup or completion.");
+    lines.push("");
+  }
 
   if (inProgress.length > 0) {
     lines.push("## In-Progress Tasks (interrupted by restart):");
@@ -103,7 +171,7 @@ function buildAgentWakeupMessage(agentId, inProgress, postRestart) {
       lines.push(`  → Run: oc-tasks show ${t.id.slice(0, 8)}`);
     }
     lines.push("");
-    lines.push("Resume the highest-priority task immediately. Use `oc-tasks show <id>` to get full context.");
+    lines.push("Resume the highest-priority task. Use `oc-tasks show <id>` to get full context.");
   }
 
   if (postRestart.length > 0) {
@@ -132,20 +200,25 @@ function sendSessionWakeup(sessionKey, message, idempotencyKey) {
 // Human notification — Discord/Slack summary for Klein.
 // ---------------------------------------------------------------------------
 
-function buildHumanMessage(agent, inProgress, postRestart) {
+function buildHumanMessage(agent, inProgress, postRestart, abortedSessions) {
   const lines = [];
 
+  // Lead with aborted session warning — most urgent signal
+  if (abortedSessions.length > 0) {
+    lines.push(`⚠️ **${agent.name} session was interrupted mid-turn** (gateway went down while actively running).`);
+  }
+
   if (inProgress.length > 0) {
-    const taskList = inProgress.map(t => `"${t.title}" (${t.phase})`).join(", ");
-    lines.push(`🔄 **${agent.name} back online.** Interrupted: ${taskList}.`);
-    lines.push(`Use \`oc-tasks list --agent ${agent.id} --status in_progress\` to see details.`);
-  } else {
-    lines.push(`🔄 **${agent.name} back online.** No interrupted tasks — ready.`);
+    const taskList = inProgress.map(t => `"${t.title}"`).join(", ");
+    lines.push(`🔄 **${agent.name} back online.** Interrupted tasks: ${taskList}`);
+    lines.push(`\`oc-tasks list --agent ${agent.id} --status in_progress\``);
+  } else if (abortedSessions.length === 0) {
+    lines.push(`🔄 **${agent.name} back online.** No interrupted tasks — ready for new work.`);
   }
 
   if (postRestart.length > 0) {
     const titles = postRestart.map(t => `"${t.title}"`).join(", ");
-    lines.push(`\n⚡ **Post-restart action required:** ${titles}`);
+    lines.push(`⚡ **Post-restart action required:** ${titles}`);
   }
 
   return lines.join("\n");
@@ -182,21 +255,22 @@ export default async function handler(event) {
     try {
       const inProgress = getInProgressTasks(agent.id);
       const postRestart = getPostRestartTasks(agent.id);
-      const hasWork = inProgress.length > 0 || postRestart.length > 0;
+      const abortedSessions = getAbortedSessions(agent.id, agent.humanChannel);
+      const hasWork = inProgress.length > 0 || postRestart.length > 0 || abortedSessions.length > 0;
 
       // 1) Human notification (Discord/Slack — always sent)
-      const humanMsg = buildHumanMessage(agent, inProgress, postRestart);
+      const humanMsg = buildHumanMessage(agent, inProgress, postRestart, abortedSessions);
       try {
         sendHumanNotification(agent.humanChannel, humanMsg);
       } catch (e) {
         console.error(`[boot-notify] Human notify failed for ${agent.id}: ${e?.message || e}`);
       }
 
-      // 2) Agent session injection — only when there is resumable work.
-      //    Uses dynamic session resolution (most recent non-cron session).
+      // 2) Agent session injection — only when there is resumable work or aborted session.
+      //    Prefers the configured humanChannel target, falls back to most recent messaging session.
       if (hasWork) {
-        const sessionKey = resolveActiveSessionKey(agent.id, agent.fallbackSessionKey);
-        const agentMsg = buildAgentWakeupMessage(agent.id, inProgress, postRestart);
+        const sessionKey = resolveActiveSessionKey(agent.id, agent.fallbackSessionKey, agent.humanChannel);
+        const agentMsg = buildAgentWakeupMessage(agent.id, inProgress, postRestart, abortedSessions);
 
         try {
           sendSessionWakeup(
