@@ -105,9 +105,13 @@ function getAbortedSessions(agentId, humanChannel) {
 }
 
 // ---------------------------------------------------------------------------
-// Task queries — no stale filtering for boot-notify.
-// If a task is in_progress, it was interrupted by the restart. Always surface it.
+// Task queries — split in_progress tasks into:
+//   - "hot" (updated within last 2h — likely truly interrupted)
+//   - "stale" (sitting in in_progress for >2h — just needs attention, not interrupted)
+// The distinction drives the language used in notifications.
 // ---------------------------------------------------------------------------
+
+const HOT_THRESHOLD_MS = 2 * 60 * 60 * 1000; // 2 hours
 
 function getInProgressTasks(agentId) {
   try {
@@ -117,12 +121,20 @@ function getInProgressTasks(agentId) {
       { timeout: 10000, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] }
     ).trim();
     const tasks = JSON.parse(raw || "[]");
-    return tasks.slice(0, 5).map(t => ({
-      id: t.id,
-      title: t.title || t.name || "unknown task",
-      phase: t.phase || "unknown",
-      description: (t.description || "").slice(0, 120),
-    }));
+    const now = Date.now();
+
+    return tasks.slice(0, 5).map(t => {
+      const updatedAt = t.updatedAt ? new Date(t.updatedAt).getTime() : 0;
+      const ageMs = updatedAt > 0 ? (now - updatedAt) : Infinity;
+      return {
+        id: t.id,
+        title: t.title || t.name || "unknown task",
+        phase: t.phase || "unknown",
+        description: (t.description || "").slice(0, 120),
+        hot: ageMs < HOT_THRESHOLD_MS,      // was active within last 2h
+        ageHours: Math.round(ageMs / 3600000),
+      };
+    });
   } catch (e) {
     console.error(`[boot-notify] getInProgressTasks failed for ${agentId}: ${e?.message}`);
     return [];
@@ -149,29 +161,44 @@ function getPostRestartTasks(agentId) {
 // ---------------------------------------------------------------------------
 
 function buildAgentWakeupMessage(agentId, inProgress, postRestart, abortedSessions) {
-  const lines = ["SYSTEM: Gateway restarted. Here is your interrupted work:"];
+  const lines = ["SYSTEM: Gateway restarted."];
   lines.push("");
 
+  // Hard interrupt: session was mid-turn when gateway went down
   if (abortedSessions.length > 0) {
-    lines.push("## ⚠️ Your session was interrupted mid-turn:");
+    lines.push("## ⚠️ Session interrupted mid-turn:");
     lines.push("The gateway went down while you were actively running. Your last turn did not complete.");
     for (const s of abortedSessions) {
       const when = s.updatedAt ? new Date(s.updatedAt).toISOString() : "unknown time";
-      lines.push(`  Session: ${s.sessionKey.slice(0, 60)} (aborted at ${when})`);
+      lines.push(`  Session aborted at: ${when}`);
     }
-    lines.push("Check what you were doing and whether any partial work needs cleanup or completion.");
+    lines.push("Check whether any partial work needs cleanup before resuming.");
     lines.push("");
   }
 
-  if (inProgress.length > 0) {
-    lines.push("## In-Progress Tasks (interrupted by restart):");
-    for (const t of inProgress) {
+  // Hot tasks: recently active — likely truly interrupted
+  const hot = inProgress.filter(t => t.hot);
+  if (hot.length > 0) {
+    lines.push("## Tasks interrupted by this restart (active within last 2h):");
+    for (const t of hot) {
       lines.push(`- [${t.id.slice(0, 8)}] "${t.title}" — phase: ${t.phase}`);
       if (t.description) lines.push(`  Context: ${t.description}`);
       lines.push(`  → Run: oc-tasks show ${t.id.slice(0, 8)}`);
     }
     lines.push("");
-    lines.push("Resume the highest-priority task. Use `oc-tasks show <id>` to get full context.");
+    lines.push("Resume these tasks. Use `oc-tasks show <id>` to get full context.");
+  }
+
+  // Stale tasks: in_progress but not recently touched — FYI, not truly interrupted
+  const stale = inProgress.filter(t => !t.hot);
+  if (stale.length > 0) {
+    lines.push("");
+    lines.push("## Previously in-progress (not recently active — FYI only):");
+    for (const t of stale) {
+      lines.push(`- [${t.id.slice(0, 8)}] "${t.title}" (~${t.ageHours}h ago) — phase: ${t.phase}`);
+      lines.push(`  → Run: oc-tasks show ${t.id.slice(0, 8)}`);
+    }
+    lines.push("These were not actively being worked on at restart. Check if still relevant.");
   }
 
   if (postRestart.length > 0) {
@@ -202,23 +229,29 @@ function sendSessionWakeup(sessionKey, message, idempotencyKey) {
 
 function buildHumanMessage(agent, inProgress, postRestart, abortedSessions) {
   const lines = [];
+  const hot = inProgress.filter(t => t.hot);
+  const stale = inProgress.filter(t => !t.hot);
 
-  // Lead with aborted session warning — most urgent signal
+  // Hard crash mid-turn — highest urgency
   if (abortedSessions.length > 0) {
-    lines.push(`⚠️ **${agent.name} session was interrupted mid-turn** (gateway went down while actively running).`);
+    lines.push(`⚠️ **${agent.name} session interrupted mid-turn** — last turn did not complete.`);
   }
 
-  if (inProgress.length > 0) {
-    const taskList = inProgress.map(t => `"${t.title}"`).join(", ");
-    lines.push(`🔄 **${agent.name} back online.** Interrupted tasks: ${taskList}`);
-    lines.push(`\`oc-tasks list --agent ${agent.id} --status in_progress\``);
+  if (hot.length > 0) {
+    // Truly interrupted — was actively being worked on
+    const taskList = hot.map(t => `"${t.title}"`).join(", ");
+    lines.push(`🔄 **${agent.name} back online.** Interrupted: ${taskList}`);
+  } else if (stale.length > 0) {
+    // Was in_progress but not recently active — don't say "interrupted"
+    const taskList = stale.map(t => `"${t.title}" (~${t.ageHours}h idle)`).join(", ");
+    lines.push(`🔄 **${agent.name} back online.** Previously in-progress (not active at restart): ${taskList}`);
   } else if (abortedSessions.length === 0) {
-    lines.push(`🔄 **${agent.name} back online.** No interrupted tasks — ready for new work.`);
+    lines.push(`🔄 **${agent.name} back online.** Nothing interrupted — ready.`);
   }
 
   if (postRestart.length > 0) {
     const titles = postRestart.map(t => `"${t.title}"`).join(", ");
-    lines.push(`⚡ **Post-restart action required:** ${titles}`);
+    lines.push(`⚡ **Post-restart check required:** ${titles}`);
   }
 
   return lines.join("\n");
