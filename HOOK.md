@@ -1,6 +1,6 @@
 ---
 name: boot-notify
-description: "On gateway startup, send a 🔄 resume message to each loop agent's Discord channel with their current in-progress task list."
+description: "On gateway startup, tell each configured agent's human channel what was interrupted, and wake the agent's session with a resume message when there is work to pick up."
 metadata:
   {
     "openclaw": {
@@ -13,9 +13,13 @@ metadata:
 
 # Boot Notify Hook
 
-Fires on `gateway:startup`. For each loop agent (main, dev, meta, school), checks
-in-progress oc-tasks and sends a resume message directly to the agent's Discord
-channel via `openclaw message send`.
+Fires on `gateway:startup`. After a 4-second delay, for each agent listed under
+`bootNotify.agents` in `~/.openclaw/data/notify.json`, it:
 
-No LLM involved — pure shell execution. Resilient: failures on one agent don't
+- reads in-progress and `post-restart` oc-tasks, plus sessions that aborted mid-turn;
+- sends a summary to the agent's `humanChannel` via `openclaw message send`;
+- if anything needs attention, injects a resume message into the agent's session
+  via `openclaw gateway call chat.send`.
+
+No LLM involved — subprocess calls only. Resilient: failures on one agent don't
 block others.

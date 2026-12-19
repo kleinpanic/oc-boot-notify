@@ -1,4 +1,4 @@
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -132,7 +132,7 @@ function getInProgressTasks(agentId) {
         phase: t.phase || "unknown",
         description: (t.description || "").slice(0, 120),
         hot: ageMs < HOT_THRESHOLD_MS,      // was active within last 2h
-        ageHours: Math.round(ageMs / 3600000),
+        ageHours: Number.isFinite(ageMs) ? Math.round(ageMs / 3600000) : null,
       };
     });
   } catch (e) {
@@ -160,6 +160,8 @@ function getPostRestartTasks(agentId) {
 // most recently active session so it knows exactly what was interrupted.
 // ---------------------------------------------------------------------------
 
+const shortId = (id) => String(id ?? "").slice(0, 8);
+
 function buildAgentWakeupMessage(agentId, inProgress, postRestart, abortedSessions) {
   const lines = ["SYSTEM: Gateway restarted."];
   lines.push("");
@@ -181,9 +183,9 @@ function buildAgentWakeupMessage(agentId, inProgress, postRestart, abortedSessio
   if (hot.length > 0) {
     lines.push("## Tasks interrupted by this restart (active within last 2h):");
     for (const t of hot) {
-      lines.push(`- [${t.id.slice(0, 8)}] "${t.title}" — phase: ${t.phase}`);
+      lines.push(`- [${shortId(t.id)}] "${t.title}" — phase: ${t.phase}`);
       if (t.description) lines.push(`  Context: ${t.description}`);
-      lines.push(`  → Run: oc-tasks show ${t.id.slice(0, 8)}`);
+      lines.push(`  → Run: oc-tasks show ${shortId(t.id)}`);
     }
     lines.push("");
     lines.push("Resume these tasks. Use `oc-tasks show <id>` to get full context.");
@@ -195,8 +197,8 @@ function buildAgentWakeupMessage(agentId, inProgress, postRestart, abortedSessio
     lines.push("");
     lines.push("## Previously in-progress (not recently active — FYI only):");
     for (const t of stale) {
-      lines.push(`- [${t.id.slice(0, 8)}] "${t.title}" (~${t.ageHours}h ago) — phase: ${t.phase}`);
-      lines.push(`  → Run: oc-tasks show ${t.id.slice(0, 8)}`);
+      lines.push(`- [${shortId(t.id)}] "${t.title}" (${t.ageHours === null ? "age unknown" : `~${t.ageHours}h ago`}) — phase: ${t.phase}`);
+      lines.push(`  → Run: oc-tasks show ${shortId(t.id)}`);
     }
     lines.push("These were not actively being worked on at restart. Check if still relevant.");
   }
@@ -205,8 +207,8 @@ function buildAgentWakeupMessage(agentId, inProgress, postRestart, abortedSessio
     lines.push("");
     lines.push("## Post-Restart Checks Required:");
     for (const t of postRestart) {
-      lines.push(`- [${t.id.slice(0, 8)}] "${t.title}"`);
-      lines.push(`  → Run: oc-tasks dispatch ${t.id.slice(0, 8)}`);
+      lines.push(`- [${shortId(t.id)}] "${t.title}"`);
+      lines.push(`  → Run: oc-tasks dispatch ${shortId(t.id)}`);
     }
     lines.push("Complete all post-restart checks and report status back to Klein.");
   }
@@ -243,7 +245,7 @@ function buildHumanMessage(agent, inProgress, postRestart, abortedSessions) {
     lines.push(`🔄 **${agent.name} back online.** Interrupted: ${taskList}`);
   } else if (stale.length > 0) {
     // Was in_progress but not recently active — don't say "interrupted"
-    const taskList = stale.map(t => `"${t.title}" (~${t.ageHours}h idle)`).join(", ");
+    const taskList = stale.map(t => `"${t.title}" (${t.ageHours === null ? "idle, age unknown" : `~${t.ageHours}h idle`})`).join(", ");
     lines.push(`🔄 **${agent.name} back online.** Previously in-progress (not active at restart): ${taskList}`);
   } else if (abortedSessions.length === 0) {
     lines.push(`🔄 **${agent.name} back online.** Nothing interrupted — ready.`);
@@ -269,6 +271,13 @@ function sendHumanNotification(humanChannel, text) {
 // ---------------------------------------------------------------------------
 // Main handler
 // ---------------------------------------------------------------------------
+
+export {
+  resolveActiveSessionKey,
+  getAbortedSessions,
+  buildAgentWakeupMessage,
+  buildHumanMessage,
+};
 
 export default async function handler(event) {
   if (event.type !== "gateway" || event.action !== "startup") return;
@@ -303,6 +312,10 @@ export default async function handler(event) {
       //    Prefers the configured humanChannel target, falls back to most recent messaging session.
       if (hasWork) {
         const sessionKey = resolveActiveSessionKey(agent.id, agent.fallbackSessionKey, agent.humanChannel);
+        if (!sessionKey) {
+          console.error(`[boot-notify] No session to wake for ${agent.id} (no match and no fallbackSessionKey).`);
+          continue;
+        }
         const agentMsg = buildAgentWakeupMessage(agent.id, inProgress, postRestart, abortedSessions);
 
         try {

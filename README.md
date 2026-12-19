@@ -1,18 +1,31 @@
 # oc-boot-notify
 
-OpenClaw gateway startup hook. Fires on every `gateway:startup` event.
+[![CI](https://github.com/kleinpanic/oc-boot-notify/actions/workflows/ci.yml/badge.svg)](https://github.com/kleinpanic/oc-boot-notify/actions/workflows/ci.yml)
 
-For each configured loop agent:
-1. Fetches interrupted in-progress `oc-tasks` (no stale filtering — if it was in_progress, it was interrupted)
-2. Fetches any `post-restart` tagged tasks (required post-reboot checks)
-3. Sends a human-readable summary to Discord/Slack (configurable via notify.json)
-4. Injects a structured resume message directly into the agent's most recent session
+OpenClaw gateway startup hook. Fires on every `gateway:startup` event, waits 4 seconds
+for channels to come up, then for each agent configured in `notify.json`:
 
-## Key fixes over original
-- Session key resolution reads `sessions.json` as a flat dict (not `data.sessions` array — that was always undefined)
-- No stale-filtering on in-progress tasks (a 3-day task shouldn't vanish from the reboot notice)
-- Wakeup message includes task IDs, phases, and `oc-tasks show` commands so agent can immediately resume
-- Uses `execFileSync` with args array (not `execSync` with shell string) for all subprocess calls
+1. Fetches its in-progress `oc-tasks` (up to 5) and splits them into **hot** (updated in the
+   last 2h — really interrupted) and **stale** (idle longer — listed as FYI, not "interrupted")
+2. Fetches any `ready` tasks tagged `post-restart` (required post-reboot checks)
+3. Finds sessions with `abortedLastRun: true` in `sessions.json` (gateway died mid-turn; cron
+   and subagent sessions ignored, at most 2)
+4. Always sends a human-readable summary to the agent's `humanChannel` (Discord, Slack, …)
+5. If there is any of the above, injects a structured resume message into the agent's session,
+   with task IDs, phases and `oc-tasks show` / `oc-tasks dispatch` commands
+
+## Requirements
+- OpenClaw gateway with hooks, and the `openclaw` CLI on `PATH`
+- `oc-tasks` CLI on `PATH`
+- Node.js 20+ (the handler is an ES module with no dependencies)
+
+## How it works
+- Session to wake: the session whose key contains the `humanChannel` target ID, else the most
+  recently updated discord/signal/telegram session (cron, subagent, deleted and
+  `agent:<id>:main` keys skipped), else `fallbackSessionKey`
+- `sessions.json` is read as a flat dict `{ sessionKey: { updatedAt, abortedLastRun, ... } }`
+- All subprocess calls use `execFileSync` with an argument array (no shell strings)
+- One agent failing doesn't stop the others; errors go to the gateway log as `[boot-notify] ...`
 
 ## Config
 All targets live in `~/.openclaw/data/notify.json`:
@@ -33,6 +46,16 @@ All targets live in `~/.openclaw/data/notify.json`:
 
 ## Deploy
 ```bash
-cp handler.js ~/.openclaw/hooks/boot-notify/handler.js
+mkdir -p ~/.openclaw/hooks/boot-notify
+cp handler.js HOOK.md ~/.openclaw/hooks/boot-notify/
 systemctl --user restart openclaw-gateway
 ```
+
+## Development
+```bash
+npm run lint   # node --check
+npm test       # node:test; fakes openclaw/oc-tasks on PATH, sends nothing
+```
+
+## License
+GPL-3.0 — see [LICENSE](LICENSE).
