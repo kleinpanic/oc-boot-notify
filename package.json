@@ -1,0 +1,16 @@
+{
+  "name": "oc-boot-notify",
+  "version": "1.0.0",
+  "description": "OpenClaw gateway:startup hook that reports interrupted work to humans and agents",
+  "private": true,
+  "type": "module",
+  "main": "handler.js",
+  "license": "GPL-3.0-only",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "node --check handler.js && node --check test/handler.test.js",
+    "test": "node --test test/*.test.js"
+  }
+}
